@@ -38,7 +38,7 @@ bash test/power_cycle_test.sh --help
 
 两个完整入口开始时会醒目提醒文件覆盖，等待 5 秒后自动继续；期间按 `q`（无需回车，`Q` 也可）或 `Ctrl+C` 退出，取消发生在权限认证、源码克隆和系统修改之前。其他按键不会跳过等待，标准输入关闭时仍等待 5 秒。
 
-两个完整部署入口均通过以下代理克隆 `bxi_controller_ros2`：usr 使用默认分支 `main`，test 先克隆 `main`（首次及失败重试一致），成功后 checkout 到 `robot_test`；切换失败立即退出，不继续部署，安装目录仍为 `/home/bxi/bxi_ws/bxi_rl_controller_ros2_example`，按设备编号计算 `ROS_DOMAIN_ID`（主机名末尾编号 + 30），随后调用仓库 `script/` 内独立的设备链接、自启动及配置生成脚本。两版按各自分支获取源码，不再使用下载站安装包；`USR_PACKAGE_URL` / `TEST_PACKAGE_URL` 不再生效。
+两个完整部署入口均通过以下代理克隆 `bxi_controller_ros2`：usr 使用默认分支 `main`，test 先克隆 `main`（首次及失败重试一致），成功后 checkout 到 `robot_test`；切换失败立即退出，不继续部署，安装目录仍为 `/home/bxi/bxi_ws/bxi_rl_controller_ros2_example`，按设备编号计算 `ROS_DOMAIN_ID`（(主机名末尾编号 + 29) % 232 + 1，在 1～232 循环），随后调用仓库 `script/` 内独立的设备链接、自启动及配置生成脚本。两版按各自分支获取源码，不再使用下载站安装包；`USR_PACKAGE_URL` / `TEST_PACKAGE_URL` 不再生效。
 
 ```bash
 # usr
