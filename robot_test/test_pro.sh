@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-PASSWORD=Bxi12345go
+export PASSWORD=Bxi12345go
 
 sudo() {
-    printf '%s\n' "$PASSWORD" | command sudo -S -p '' "$@"
+    command sudo -S -p '' "$@" <<< "$PASSWORD"
 }
+export -f sudo
 
 script_name="${BASH_SOURCE[0]##*/}"
 printf '[进入脚本] %s\n' "$script_name" >&2
@@ -18,7 +19,8 @@ trap '
 
 workspace=/home/bxi/bxi_ws
 project="$workspace/bxi_rl_controller_ros2_example"
-repository_url="https://v4.gh-proxy.org/https://github.com/bxirobotics/bxi_controller_ros2.git"
+archive=/home/bxi/bxi_archive
+repository_url="https://download.bxirobotics.cn/d/ELF3/bxi_rl_controller_ros2_example/robot_test/bxi_rl_controller_ros2_example.tar.gz"
 service=ros_elf_launch.service
 
 trap 'printf "\n已取消部署。\n" >&2; exit 130' INT
@@ -39,68 +41,72 @@ while ((SECONDS < wait_until)); do
 done
 trap - INT
 
-for command_name in sudo timeout systemctl git grep sed udevadm chmod hostname mkdir mktemp realpath bash systemd-analyze cp mv rm install dirname awk; do
+for command_name in sudo timeout systemctl wget tar grep sed udevadm flock chmod chown id hostname mkdir mktemp realpath bash systemd-analyze cp mv rm install dirname awk; do
     type -P "$command_name" >/dev/null || { echo "missing command: $command_name" >&2; exit 1; }
 done
 [[ -f /opt/bxi/bxi_ros2_pkg/setup.bash ]] || { echo 'missing bxi_ros2_pkg/setup.bash' >&2; exit 1; }
-short_hostname="$(hostname)"
-short_hostname="${short_hostname%%.*}"
-[[ "$short_hostname" =~ ([0-9]+)$ ]] || { echo "hostname lacks numeric suffix: $short_hostname" >&2; exit 1; }
-device_id="${BASH_REMATCH[1]}"
-((${#device_id} <= 3)) || { echo "device id out of range: $device_id" >&2; exit 1; }
-# shortcut: Domain ID 每232个编号复用，跨机通信需另行隔离或分配。
-domain=$(((10#$device_id + 29) % 232 + 1))
 
 sudo -v
-mkdir -p "$workspace"
-stage="$(mktemp -d "$workspace/.test-pro.XXXXXX")"
+mkdir -p "$workspace" /home/bxi/.cache/bxi-build/deploy "$archive"
+stage="$(mktemp -d /home/bxi/.cache/bxi-build/deploy/test-pro.XXXXXX)"
 candidate="$stage/bxi_rl_controller_ros2_example"
-if ! GIT_TERMINAL_PROMPT=0 git clone --branch main "$repository_url" "$candidate"; then
-    echo "git clone failed; removing $project and retrying once" >&2
-    if systemctl cat "$service" >/dev/null 2>&1; then
-        sudo timeout 20s systemctl stop "$service"
-        sudo systemctl disable "$service"
-    fi
-    sudo rm -rf -- "$project" "$candidate"
-    GIT_TERMINAL_PROMPT=0 git clone --branch main "$repository_url" "$candidate"
+download_source() {
+    wget -O "$stage/source.tar.gz" "$repository_url" &&
+        tar -xzf "$stage/source.tar.gz" -C "$stage"
+}
+if ! download_source; then
+    echo 'source download failed; retrying once without replacing the current project' >&2
+    rm -rf -- "$candidate"
+    download_source
 fi
-git -C "$candidate" checkout robot_test
-for name in build.sh script/ros_elf_launch.service script/udev/70-bxi-{bat,imu,remote}.rules script/bxi-battle-dragon-link; do
+for name in build.sh script/ros_elf_launch.service script/udev/70-bxi-{bat,imu,remote}.rules script/bxi-battle-dragon-link script/bxi-imu-link script/bxi-imu-link.service; do
     [[ -f "$candidate/$name" ]] || { echo "repository lacks $name" >&2; exit 1; }
 done
 
-if [[ -n "${BXI_DEPLOY_SCRIPTS_DIR:-}" ]]; then
-    [[ "$BXI_DEPLOY_SCRIPTS_DIR" == /* ]] || { echo 'BXI_DEPLOY_SCRIPTS_DIR must be an external absolute path' >&2; exit 1; }
-    scripts="$(realpath -e -- "$BXI_DEPLOY_SCRIPTS_DIR")"
-    project_path="$(realpath -m -- "$project")"
-    [[ "$scripts" != "$project_path" && "$scripts" != "$project_path/"* ]] || { echo 'BXI_DEPLOY_SCRIPTS_DIR must be outside the replaced project' >&2; exit 1; }
-else
-    scripts="$candidate/script"
-fi
+scripts="$candidate/script"
 for name in deploy_autostart.sh deploy_device_links.sh generate_ros_config.sh generate_robot_config.sh; do
-    [[ -f "$scripts/$name" ]] || { echo "missing $scripts/$name; set BXI_DEPLOY_SCRIPTS_DIR to a local module directory" >&2; exit 1; }
+    [[ -f "$scripts/$name" ]] || { echo "missing $scripts/$name" >&2; exit 1; }
     bash -n "$scripts/$name"
 done
 robot_config=/opt/bxi/robot_config.yaml
 BXI_ROBOT_CONFIG_FILE="$stage/robot_config.yaml" bash "$scripts/generate_robot_config.sh"
 bash -n "$candidate/build.sh"
-bash "$scripts/generate_ros_config.sh" "$candidate/script/ros_elf_launch.service" "$domain" > "$stage/ros-elf-preflight.service"
+# 从包内生成的YAML取Domain，避免新版入口加载旧生成器时因缺参退出。
+domain="$(awk '$1 == "ros_domain_id:" { print $2 }' "$stage/robot_config.yaml")"
+[[ "$domain" =~ ^[0-9]{1,3}$ ]] && ((10#$domain >= 1 && 10#$domain <= 232)) || {
+    echo "invalid generated ROS_DOMAIN_ID: $domain" >&2
+    exit 1
+}
+if grep -q '^generate_ros_config()' "$scripts/generate_ros_config.sh"; then
+    bash "$scripts/generate_ros_config.sh" > "$stage/ros-elf-preflight.service"
+else
+    bash "$scripts/generate_ros_config.sh" "$scripts/ros_elf_launch.service" "$domain" > "$stage/ros-elf-preflight.service"
+fi
+grep -qx "Environment=ROS_DOMAIN_ID=$domain" "$stage/ros-elf-preflight.service" || {
+    echo 'robot config and service ROS_DOMAIN_ID differ' >&2
+    exit 1
+}
 SYSTEMD_UNIT_PATH=/usr/lib/systemd/system:/lib/systemd/system systemd-analyze --generators=no verify "$stage/ros-elf-preflight.service"
 
-backup="$(mktemp -d "$workspace/.pre-deploy.XXXXXX")"
+if [[ -w "$archive" && -x "$archive" ]]; then
+    backup="$(mktemp -d "$archive/pre-deploy.XXXXXX")"
+else
+    backup="$(sudo mktemp -d "$archive/pre-deploy.XXXXXX")"
+    sudo chown -- "$(id -u):$(id -g)" "$backup"
+fi
 if [[ -e "$robot_config" || -L "$robot_config" ]]; then
     sudo cp -pL -- "$robot_config" "$backup/robot_config.yaml"
 fi
 
-bash "$scripts/deploy_autostart.sh" "$candidate/script/ros_elf_launch.service" "$domain" prepare
+BXI_AUTOSTART_MODE=prepare bash "$scripts/deploy_autostart.sh"
 if [[ -e "$project" ]]; then
     sudo mv "$project" "$backup/"
     echo "previous project retained at $backup/bxi_rl_controller_ros2_example"
 fi
 mv "$candidate" "$project"
-[[ -n "${BXI_DEPLOY_SCRIPTS_DIR:-}" ]] || scripts="$project/script"
+scripts="$project/script"
 
-bash "$scripts/deploy_device_links.sh" "$project/script"
+bash "$scripts/deploy_device_links.sh"
 cd "$project"
 sudo rm -rf -- "$project/build" "$project/install" "$project/log"
 bash -c '
@@ -114,5 +120,5 @@ bash -c '
 [[ -f install/setup.bash ]] || { echo 'build did not produce install/setup.bash' >&2; exit 1; }
 sudo install -m 0644 "$stage/robot_config.yaml" "$robot_config"
 echo "deployment backup: $backup"
-bash "$scripts/deploy_autostart.sh" "$project/script/ros_elf_launch.service" "$domain" start
+BXI_AUTOSTART_MODE=start bash "$scripts/deploy_autostart.sh"
 echo "test deployment complete: $project (ROS_DOMAIN_ID=$domain, service=$(systemctl is-active "$service"))"
